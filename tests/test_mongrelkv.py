@@ -4260,6 +4260,49 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
             ctx3 = rq3.get()
             self.assertEqual(ctx3.prompt_cache_count, 0)
 
+            # Identical page bytes with a DIFFERENT manifest captured_token_origin MUST NOT
+            # reuse tenant-alpha's origin=0 cached KV (must get a distinct salted cache key)!
+            (pdir / "gqa_orig16.mkkv").write_bytes(blob)
+            (pdir / "gqa_orig16.raw").write_bytes(b"raw-gqa")
+            (pdir / "gqa_orig16.manifest.json").write_text(
+                json.dumps(
+                    _make_manifest(
+                        layer_set=list(parsed.layer_ids),
+                        shape=[len(parsed.layer_ids), parsed.n_tokens, parsed.n_kv_heads],
+                        dtype="mixed_v2",
+                        quantization="mixed_v2",
+                        payload_reference="gqa_orig16.mkkv",
+                        checksum=compute_combined_page_checksum(b"raw-gqa", blob),
+                        captured_token_origin=16,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            mk_args_orig16 = GenerationArguments(
+                model=mk_args.model,
+                sampling=mk_args.sampling,
+                logits=mk_args.logits,
+                stop_words=[],
+                max_tokens=2,
+                num_draft_tokens=0,
+                logprobs=False,
+                top_logprobs=-1,
+                seed=None,
+                chat_template_kwargs=None,
+                mongrel_kv=MongrelKVArguments(
+                    page="gqa_orig16.mkkv",
+                    from_request=True,
+                    tenant_id="tenant-alpha",
+                ),
+            )
+            rq4 = Queue()
+            rg._serve_single(
+                (rq4, CompletionRequest("text", "hi", [], None, None), mk_args_orig16),
+                mx.default_stream(mx.default_device()),
+            )
+            ctx4 = rq4.get()
+            self.assertEqual(ctx4.prompt_cache_count, 0)
+
     def test_wave3_i6_i7_f2_cache_toctou_gpu_dequant_warmup_and_rollback(self):
         # 1. Startup warmup hook (Issue 11) is idempotent and warms all kernels.
         w1 = warmup_mongrelkv_mlx(force=True)
@@ -5060,6 +5103,758 @@ class TestMongrelKVCliAndServerWiring(unittest.TestCase):
                 resolve_max_blob_bytes(bad_kw)  # type: ignore[arg-type]
             with self.assertRaises(MongrelKVValidationError):
                 resolve_max_decoded_bytes(bad_kw)  # type: ignore[arg-type]
+
+    def test_deepseek_mla_scope9_extract_hydrate_fwht_and_rope_rebase(self):
+        """End-to-end DeepSeek MLA scope_id=9 (512 c_KV + 64 k_pe = 576d) test in mlx-lm.
+
+        Verifies:
+        - Dynamic capability detection (`arch_family='deepseek_mla'`, `scope='generic_mla'`)
+        - Non-latent MLA (`deepseek_v32` with indexer) and `deepseek_v41` fail closed (never Mamba2)
+        - Extract -> save `.mkkv` + `.raw` + canonical `.manifest.json` -> reload & hydrate at
+          `pos_offset=0` AND `pos_offset>0`
+        - Bit-exact BF16 parity (and exact `c_kv` bit-invariance + `k_pe`-only RoPE rebasing)
+        - High-SNR recall for `INT8_G32`, `INT4_G32`, `MLA_INT4_G32_FWHT_B512` (`H_512 (+) I_64`),
+          and `MLA_INT4_G32_FWHT` (pure-NoPE 512d)
+        - Byte-exact wire parity with canonical `mongrelkv` reference package
+        - Fail-closed policy & wire validation (non-empty V, strict_bolt_geometry, allow_mla_int4*,
+          wrong head_dim, YaRN non-zero offset, cross-arch mismatch)
+        """
+        from mlx_lm.models import deepseek_v3, deepseek_v32, deepseek_v41
+        from mlx_lm.models.mongrelkv import (
+            GENERIC_MLA_SCOPE,
+            MLA_B512_HEAD_DIM,
+            block_fwht_512_f32_last_dim,
+            compute_combined_page_checksum,
+            compute_sha256_hex,
+            fwht_f32_last_dim,
+        )
+
+        mx.random.seed(123)
+        cfg = deepseek_v3.ModelArgs(
+            model_type="deepseek_v3",
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=512,
+            q_lora_rank=64,
+            qk_rope_head_dim=64,
+            v_head_dim=32,
+            qk_nope_head_dim=32,
+            first_k_dense_replace=2,
+            max_position_embeddings=256,
+            rope_theta=10000.0,
+            rope_scaling=None,
+        )
+        model = deepseek_v3.Model(cfg)
+        mx.eval(model.parameters())
+
+        # 1. Capabilities detection.
+        caps = describe_mongrelkv_capabilities(model)
+        self.assertEqual(caps.arch_family, "deepseek_mla")
+        self.assertTrue(caps.supports_mkkv)
+        self.assertFalse(caps.supports_mhsp)
+        self.assertFalse(caps.supports_chsp)
+        self.assertEqual(caps.mla_layers, (0, 1))
+        self.assertEqual(caps.global_layers, (0, 1))
+        self.assertEqual(caps.supported_mkkv_scopes, (GENERIC_MLA_SCOPE,))
+
+        # DeepSeek-V3.2 (indexer CacheList) and V4.1 (LayerCache) must NOT be misclassified.
+        v32_cfg = deepseek_v32.ModelArgs(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=64,
+            q_lora_rank=32,
+            qk_rope_head_dim=16,
+            v_head_dim=16,
+            qk_nope_head_dim=16,
+            index_head_dim=32,
+            index_n_heads=2,
+            index_topk=8,
+            first_k_dense_replace=1,
+        )
+        v32_caps = describe_mongrelkv_capabilities(deepseek_v32.Model(v32_cfg))
+        self.assertEqual(v32_caps.arch_family, "unsupported")
+        self.assertFalse(v32_caps.supports_mkkv)
+        self.assertFalse(v32_caps.supports_chsp)
+
+        v41_cfg = deepseek_v41.ModelArgs(
+            vocab_size=64,
+            hidden_size=64,
+            moe_intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            head_dim=64,
+            q_lora_rank=32,
+            qk_rope_head_dim=16,
+            o_lora_rank=16,
+            o_groups=2,
+            index_head_dim=32,
+            index_n_heads=2,
+            index_topk=8,
+            n_routed_experts=2,
+            num_experts_per_tok=1,
+            hc_mult=2,
+            compress_ratios=(1,),
+            kv_source_layer_ids=(0,),
+            index_source_layer_ids=(0,),
+        )
+        v41_caps = describe_mongrelkv_capabilities(deepseek_v41.Model(v41_cfg))
+        self.assertEqual(v41_caps.arch_family, "unsupported")
+        self.assertFalse(v41_caps.supports_chsp)
+
+        # 2. Prefill reference doc tokens & build sequential reference at pos_offset=0 and pos_offset=4.
+        prefix_tokens = [1, 2, 3, 4]
+        doc_tokens = [10, 11, 12, 13, 14, 15, 16, 17]
+        query_tokens = [20, 21, 22]
+
+        doc_cache = make_prompt_cache(model)
+        _ = model(mx.array([doc_tokens], dtype=mx.int32), cache=doc_cache)
+        mx.eval([c.state for c in doc_cache])
+
+        # Reference continuation at pos_offset=0: [doc_tokens] + [query_tokens]
+        ref0_cache = make_prompt_cache(model)
+        _ = model(mx.array([doc_tokens], dtype=mx.int32), cache=ref0_cache)
+        ref0_logits = model(mx.array([query_tokens], dtype=mx.int32), cache=ref0_cache)
+        mx.eval(ref0_logits)
+        ref0_last = np.asarray(ref0_logits[0, -1, :].astype(mx.float32))
+
+        # Reference at pos_offset=4: prefill prefix_tokens, then check what k_pe looks like when doc_tokens
+        # were prefilled at offset=4 (pure causal K_pe rebase check: c_kv depends on earlier tokens in full
+        # seq, so build exact cache-rebase reference by keeping c_kv untouched and applying model.rope to k_pe
+        # at delta_pos=+4!).
+        rebased_ref_cache = make_prompt_cache(model)
+        _ = model(mx.array([prefix_tokens], dtype=mx.int32), cache=rebased_ref_cache)
+        for lid in (0, 1):
+            c_kv_ref = doc_cache[lid].keys[:, :, : len(doc_tokens), :]
+            k_pe_ref = doc_cache[lid].values[:, :, : len(doc_tokens), :]
+            # Rotate each already-post-RoPE token by constant +len(prefix_tokens) (L=1 slice -> exact +delta_pos).
+            k_pe_rot = mx.concatenate(
+                [
+                    model.layers[lid].self_attn.rope(
+                        k_pe_ref[:, :, t : t + 1, :], offset=len(prefix_tokens)
+                    )
+                    for t in range(len(doc_tokens))
+                ],
+                axis=2,
+            )
+            rebased_ref_cache[lid].update_and_fetch(c_kv_ref, k_pe_rot)
+        rebased_ref_logits = model(
+            mx.array([query_tokens], dtype=mx.int32), cache=rebased_ref_cache
+        )
+        mx.eval(rebased_ref_logits)
+        rebased_ref_last = np.asarray(rebased_ref_logits[0, -1, :].astype(mx.float32))
+
+        def _cos(a: np.ndarray, b: np.ndarray) -> float:
+            af = a.astype(np.float64).reshape(-1)
+            bf = b.astype(np.float64).reshape(-1)
+            return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+        # 3. Round-trip BF16 (v1 & v2), INT8_G32 (v1 & v2), INT4_G32 (v2), MLA_INT4_G32_FWHT_B512 (v2).
+        raw_doc_bytes = b"synthetic-deepseek-mla-doc"
+        quant_specs = [
+            (1, KvQuantKind.BF16, False, 0.99999, True),
+            (2, KvQuantKind.BF16, False, 0.99999, True),
+            (1, KvQuantKind.INT8_G32, False, 0.999, False),
+            (2, KvQuantKind.INT8_G32, False, 0.999, False),
+            (2, KvQuantKind.INT4_G32, False, 0.95, False),
+            (2, KvQuantKind.MLA_INT4_G32_FWHT_B512, False, 0.97, False),
+            (2, KvQuantKind.MLA_INT4_G32_FWHT_B512, True, 0.98, False),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            for idx, (ver, qk, lq8, min_cos, expect_bf16_exact) in enumerate(quant_specs):
+                blob = extract_mkkv_page(
+                    model,
+                    doc_cache,
+                    version=ver,
+                    scope=GENERIC_MLA_SCOPE,
+                    quant=qk,
+                    last_layer_q8=lq8,
+                )
+                parsed = parse_mkkv(blob, decode_tensors=False)
+                self.assertTrue(parsed.is_mla)
+                self.assertEqual(parsed.scope, GENERIC_MLA_SCOPE)
+                self.assertEqual(parsed.n_kv_heads, 1)
+                self.assertEqual(parsed.n_tokens, len(doc_tokens))
+                self.assertEqual(parsed.layer_ids, (0, 1))
+                for lv in parsed.layers:
+                    self.assertEqual(lv.head_dim, MLA_B512_HEAD_DIM)
+                    self.assertEqual(len(lv.v_data or b""), 0)
+                    self.assertEqual(len(lv.v_scales_f16 or b""), 0)
+                    self.assertIsNone(lv.v)
+
+                # Byte-exact cross-check against canonical `mongrelkv` reference package if installed.
+                try:
+                    import mongrelkv as ref_mk
+
+                    ref_parsed = ref_mk.parse_mkkv(blob, decode_tensors=True)
+                    self.assertTrue(ref_parsed.is_mla)
+                    for lv_mlx, lv_ref in zip(parsed.layers, ref_parsed.layers):
+                        np.testing.assert_allclose(lv_mlx.k, lv_ref.k, atol=0.0, rtol=0.0)
+                except ImportError:
+                    pass
+
+                stem = f"mla_{idx}_v{ver}_{qk.label}_{int(lq8)}"
+                mkkv_path = pdir / f"{stem}.mkkv"
+                raw_path = pdir / f"{stem}.raw"
+                man_path = pdir / f"{stem}.manifest.json"
+                mkkv_path.write_bytes(blob)
+                raw_path.write_bytes(raw_doc_bytes)
+                if parsed.is_mixed_v2:
+                    dtype_s, quant_s = "mixed_v2", "mixed_v2"
+                elif parsed.page_quant == KvQuantKind.BF16:
+                    dtype_s, quant_s = "bf16", "bf16"
+                elif parsed.page_quant == KvQuantKind.INT8_G32:
+                    dtype_s, quant_s = "int8", "int8_g32"
+                else:
+                    dtype_s, quant_s = "int4", "int4_g32"
+                manifest = {
+                    "memory_id": idx + 1,
+                    "revision_id": 1,
+                    "parent_id": None,
+                    "lineage_id": 1,
+                    "principal_scope": [1, 1],
+                    "policy_generation": 1,
+                    "transaction_generation": 1,
+                    "valid_from_ts": 0,
+                    "valid_to_ts": 0,
+                    "content_hash": compute_sha256_hex(raw_doc_bytes),
+                    "source_byte_ranges": [[0, len(raw_doc_bytes)]],
+                    "tokenizer_fingerprint": "0" * 64,
+                    "token_ids": list(doc_tokens),
+                    "byte_token_map": [[0, 0]],
+                    "embedder_fingerprint": "0" * 64,
+                    "representation_kind": "mongrel_kv",
+                    "model_fingerprint": "0" * 64,
+                    "adapter_fingerprint": None,
+                    "layer_set": [0, 1],
+                    "shape": [2, len(doc_tokens), 1],
+                    "dtype": dtype_s,
+                    "quantization": quant_s,
+                    "position_contract": "engine_post_rope:mla_512_64",
+                    "payload_reference": mkkv_path.name,
+                    "checksum": compute_combined_page_checksum(raw_doc_bytes, blob),
+                    "enable_thinking": False,
+                    "captured_token_origin": 0,
+                }
+                man_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+                loaded = load_mongrelkv_page(
+                    mkkv_path.name,
+                    allowed_dir=pdir,
+                    require_manifest=True,
+                    require_checksum=True,
+                    decode_tensors=False,
+                )
+
+                # Hydrate at pos_offset=0
+                c0, rem0, hyd0 = prepare_and_hydrate_prompt_cache(
+                    model,
+                    query_tokens,
+                    loaded,
+                    pos_offset=0,
+                    dtype=mx.bfloat16 if expect_bf16_exact else mx.float32,
+                )
+                self.assertEqual(rem0, query_tokens)
+                self.assertEqual(hyd0.n_tokens, len(doc_tokens))
+                self.assertEqual(hyd0.populated_layers, (0, 1))
+                for lid in (0, 1):
+                    self.assertEqual(c0[lid].offset, len(doc_tokens))
+                    self.assertEqual(c0[lid].keys.shape[-1], 512)
+                    self.assertEqual(c0[lid].values.shape[-1], 64)
+                    if expect_bf16_exact:
+                        # Bit-exact BF16 parity on both c_kv and k_pe!
+                        got_c = np.asarray(c0[lid].keys[0, :, : len(doc_tokens), :].astype(mx.float32))
+                        exp_c = np.asarray(doc_cache[lid].keys[0, :, : len(doc_tokens), :].astype(mx.bfloat16).astype(mx.float32))
+                        got_p = np.asarray(c0[lid].values[0, :, : len(doc_tokens), :].astype(mx.float32))
+                        exp_p = np.asarray(doc_cache[lid].values[0, :, : len(doc_tokens), :].astype(mx.bfloat16).astype(mx.float32))
+                        np.testing.assert_array_equal(got_c, exp_c)
+                        np.testing.assert_array_equal(got_p, exp_p)
+                lg0 = model(mx.array([query_tokens], dtype=mx.int32), cache=c0)
+                mx.eval(lg0)
+                got0_last = np.asarray(lg0[0, -1, :].astype(mx.float32))
+                self.assertGreaterEqual(_cos(got0_last, ref0_last), min_cos)
+                if expect_bf16_exact:
+                    self.assertEqual(int(np.argmax(got0_last)), int(np.argmax(ref0_last)))
+
+                # Hydrate at pos_offset=4 (k_pe tail ONLY rotated; c_kv prefix untouched!)
+                c4, rem4, hyd4 = prepare_and_hydrate_prompt_cache(
+                    model,
+                    prefix_tokens + query_tokens,
+                    loaded,
+                    pos_offset=len(prefix_tokens),
+                    dtype=mx.float32,
+                )
+                self.assertEqual(rem4, query_tokens)
+                self.assertEqual(hyd4.pos_offset, len(prefix_tokens))
+                for lid in (0, 1):
+                    self.assertEqual(c4[lid].offset, len(prefix_tokens) + len(doc_tokens))
+                    if expect_bf16_exact:
+                        # c_kv must be bit-identical between pos_offset=0 and pos_offset=4!
+                        c_at_0 = np.asarray(c0[lid].keys[0, :, : len(doc_tokens), :].astype(mx.float32))
+                        c_at_4 = np.asarray(
+                            c4[lid].keys[0, :, len(prefix_tokens) : len(prefix_tokens) + len(doc_tokens), :].astype(mx.float32)
+                        )
+                        np.testing.assert_array_equal(c_at_4, c_at_0)
+                        # k_pe must match model.rope(k_pe, offset=4) closely!
+                        p_at_4 = np.asarray(
+                            c4[lid].values[0, :, len(prefix_tokens) : len(prefix_tokens) + len(doc_tokens), :].astype(mx.float32)
+                        )
+                        p_ref = np.asarray(
+                            rebased_ref_cache[lid].values[0, :, len(prefix_tokens) : len(prefix_tokens) + len(doc_tokens), :].astype(mx.float32)
+                        )
+                        np.testing.assert_allclose(p_at_4, p_ref, atol=2e-2, rtol=2e-2)
+                lg4 = model(mx.array([query_tokens], dtype=mx.int32), cache=c4)
+                mx.eval(lg4)
+                got4_last = np.asarray(lg4[0, -1, :].astype(mx.float32))
+                self.assertGreaterEqual(_cos(got4_last, rebased_ref_last), min_cos)
+
+            # 4. Policy gating: allow_mla_int4=False & allow_mla_int4_fwht=False fail closed.
+            fwht_name = f"mla_5_v2_{KvQuantKind.MLA_INT4_G32_FWHT_B512.label}_0.mkkv"
+            int4_name = f"mla_4_v2_{KvQuantKind.INT4_G32.label}_0.mkkv"
+            with self.assertRaises(MongrelKVSecurityError):
+                load_mongrelkv_page(
+                    int4_name, allowed_dir=pdir, allow_mla_int4=False, decode_tensors=False
+                )
+            with self.assertRaises(MongrelKVSecurityError):
+                load_mongrelkv_page(
+                    fwht_name,
+                    allowed_dir=pdir,
+                    allow_mla_int4=True,
+                    allow_mla_int4_fwht=False,
+                    decode_tensors=False,
+                )
+
+        # 5. Pure-NoPE 512d MLA (`MLA_INT4_G32_FWHT` id=6) + self-inverse FWHT parity.
+        rng = np.random.default_rng(77)
+        x512 = rng.standard_normal((6, 1, 512)).astype(np.float32)
+        np.testing.assert_allclose(
+            fwht_f32_last_dim(fwht_f32_last_dim(x512)), x512, atol=1e-5
+        )
+        x576 = rng.standard_normal((6, 1, 576)).astype(np.float32)
+        x576_rot = block_fwht_512_f32_last_dim(x576)
+        np.testing.assert_array_equal(x576_rot[..., 512:], x576[..., 512:])
+        np.testing.assert_allclose(
+            block_fwht_512_f32_last_dim(x576_rot), x576, atol=1e-5
+        )
+        mla512_blob = encode_mkkv_v2(
+            scope=GENERIC_MLA_SCOPE,
+            n_tokens=6,
+            layers_kv={0: (x512, None)},
+            layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT},
+            n_kv_heads=1,
+        )
+        parsed512 = parse_mkkv(mla512_blob)
+        self.assertIsNone(parsed512.layers[0].v)
+        self.assertGreater(_cos(parsed512.layers[0].k, x512), 0.98)
+
+        # 6. Fail-closed wire & compatibility checks.
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v1(
+                scope=GENERIC_MLA_SCOPE,
+                quant=KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                n_tokens=6,
+                layers_kv={0: (x576, None)},
+                n_kv_heads=1,
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v2(
+                scope=GENERIC_MLA_SCOPE,
+                n_tokens=6,
+                layers_kv={0: (x512, None)},
+                layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT_B512},
+                n_kv_heads=1,
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v2(
+                scope=GENERIC_MLA_SCOPE,
+                n_tokens=6,
+                layers_kv={0: (x576, x576)},
+                layer_quants={0: KvQuantKind.INT8_G32},
+                n_kv_heads=1,
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(mla512_blob, strict_bolt_geometry=True)
+        # Non-MLA page must fail closed on MLA model.
+        non_mla_blob = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.BF16,
+            n_tokens=4,
+            layers_kv={
+                0: (
+                    np.zeros((4, 1, 64), dtype=np.float32),
+                    np.zeros((4, 1, 64), dtype=np.float32),
+                ),
+                1: (
+                    np.zeros((4, 1, 64), dtype=np.float32),
+                    np.zeros((4, 1, 64), dtype=np.float32),
+                ),
+            },
+            n_kv_heads=1,
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(
+                model, query_tokens, parse_mkkv(non_mla_blob)
+            )
+        # YaRN MLA rejects non-zero pos_offset fail-closed.
+        yarn_cfg = deepseek_v3.ModelArgs(
+            model_type="deepseek_v3",
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=512,
+            q_lora_rank=64,
+            qk_rope_head_dim=64,
+            v_head_dim=32,
+            qk_nope_head_dim=32,
+            first_k_dense_replace=2,
+            max_position_embeddings=256,
+            rope_theta=10000.0,
+            rope_scaling={
+                "type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 256,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+            },
+        )
+        yarn_model = deepseek_v3.Model(yarn_cfg)
+        yarn_blob = extract_mkkv_page(
+            model,
+            doc_cache,
+            version=2,
+            scope=GENERIC_MLA_SCOPE,
+            quant=KvQuantKind.BF16,
+            last_layer_q8=False,
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(
+                yarn_model,
+                prefix_tokens + query_tokens,
+                parse_mkkv(yarn_blob),
+                pos_offset=len(prefix_tokens),
+            )
+
+        # 7. Fail-closed cross-split MLA (512+64 vs 448+128), B512 split guard, DeepSeek-V2 non-MLA, and gpt-oss sinks.
+        alt_split_cfg = deepseek_v3.ModelArgs(
+            model_type="deepseek_v3",
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=448,
+            q_lora_rank=64,
+            qk_rope_head_dim=128,
+            v_head_dim=32,
+            qk_nope_head_dim=32,
+            first_k_dense_replace=2,
+            max_position_embeddings=256,
+            rope_theta=10000.0,
+            rope_scaling=None,
+        )
+        alt_split_model = deepseek_v3.Model(alt_split_cfg)
+        # 512+64 page MUST fail closed on 448+128 model even though both sum to 576!
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(
+                alt_split_model, query_tokens, parse_mkkv(yarn_blob)
+            )
+        # MLA_INT4_G32_FWHT_B512 extraction MUST fail closed on non-(512,64) split!
+        alt_cache = make_prompt_cache(alt_split_model)
+        _ = alt_split_model(mx.array([doc_tokens], dtype=mx.int32), cache=alt_cache)
+        mx.eval([c.state for c in alt_cache])
+        with self.assertRaises(MongrelKVCompatibilityError):
+            extract_mkkv_page(
+                alt_split_model,
+                alt_cache,
+                version=2,
+                scope=GENERIC_MLA_SCOPE,
+                quant=KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                last_layer_q8=False,
+            )
+        # Explicit manifest position_contract='engine_post_rope:mla_448_128' allows same-split
+        # hydration on 448+128 and rejects on 512+64!
+        alt_bf16 = extract_mkkv_page(
+            alt_split_model,
+            alt_cache,
+            version=2,
+            scope=GENERIC_MLA_SCOPE,
+            quant=KvQuantKind.BF16,
+            last_layer_q8=False,
+        )
+        with tempfile.TemporaryDirectory() as td_split:
+            sp = Path(td_split)
+            (sp / "alt.mkkv").write_bytes(alt_bf16)
+            (sp / "alt.raw").write_bytes(b"alt-split")
+            alt_man = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [1, 1],
+                "policy_generation": 1,
+                "transaction_generation": 1,
+                "valid_from_ts": 0,
+                "valid_to_ts": 0,
+                "content_hash": compute_sha256_hex(b"alt-split"),
+                "source_byte_ranges": [[0, 9]],
+                "tokenizer_fingerprint": "0" * 64,
+                "token_ids": list(doc_tokens),
+                "byte_token_map": [[0, 0]],
+                "embedder_fingerprint": "0" * 64,
+                "representation_kind": "mongrel_kv",
+                "model_fingerprint": "0" * 64,
+                "adapter_fingerprint": None,
+                "layer_set": [0, 1],
+                "shape": [2, len(doc_tokens), 1],
+                "dtype": "mixed_v2",
+                "quantization": "mixed_v2",
+                "position_contract": "engine_post_rope:mla_448_128",
+                "payload_reference": "alt.mkkv",
+                "checksum": compute_combined_page_checksum(b"alt-split", alt_bf16),
+                "enable_thinking": False,
+            }
+            (sp / "alt.manifest.json").write_text(json.dumps(alt_man), encoding="utf-8")
+            alt_loaded = load_mongrelkv_page("alt.mkkv", allowed_dir=sp)
+            # Same-split succeeds
+            prepare_and_hydrate_prompt_cache(alt_split_model, query_tokens, alt_loaded)
+            # Cross-split into 512+64 fails closed!
+            with self.assertRaises(MongrelKVCompatibilityError):
+                prepare_and_hydrate_prompt_cache(model, query_tokens, alt_loaded)
+            # Untagged 576d BF16 page (no manifest) MUST fail closed on 512+64 too!
+            with self.assertRaises(MongrelKVCompatibilityError):
+                prepare_and_hydrate_prompt_cache(model, query_tokens, parse_mkkv(alt_bf16))
+            with self.assertRaises(MongrelKVCompatibilityError):
+                prepare_and_hydrate_prompt_cache(model, query_tokens, parse_mkkv(yarn_blob))
+            # Malformed, conflicting, or oversized mla_* position_contract MUST fail closed!
+            for bad_pc in (
+                "engine_post_rope:mla_bad",
+                "engine_post_rope:mla_480_96:mla_512_64",
+                f"engine_post_rope:mla_{'9' * 4301}_64",
+            ):
+                bad_pc_man = dict(alt_man, position_contract=bad_pc, payload_reference="bad_pc.mkkv")
+                (sp / "bad_pc.mkkv").write_bytes(alt_bf16)
+                (sp / "bad_pc.raw").write_bytes(b"alt-split")
+                (sp / "bad_pc.manifest.json").write_text(json.dumps(bad_pc_man), encoding="utf-8")
+                bad_pc_loaded = load_mongrelkv_page("bad_pc.mkkv", allowed_dir=sp)
+                with self.assertRaises(MongrelKVCompatibilityError):
+                    prepare_and_hydrate_prompt_cache(alt_split_model, query_tokens, bad_pc_loaded)
+            # DeepSeek-V4.1 non-compressor attention (no n_kv_heads) MUST NOT advertise CHSP!
+            v41_attn_stub = SimpleNamespace(
+                model_type="deepseek_v41",
+                layers=[SimpleNamespace(self_attn=SimpleNamespace(q_proj=object(), o_proj=object()))],
+                args=SimpleNamespace(model_type="deepseek_v41"),
+            )
+            v41_stub_caps = describe_mongrelkv_capabilities(v41_attn_stub)
+            self.assertEqual(v41_stub_caps.arch_family, "unsupported")
+            self.assertFalse(v41_stub_caps.supports_chsp)
+            # Hybrid MLA + GDN model MUST fail closed on stateless generic_mla page!
+            hybrid_mla = SimpleNamespace(
+                model_type="hybrid_mla_gdn",
+                layers=[
+                    model.model.layers[0],
+                    SimpleNamespace(layer_type="linear_attention", linear_attn=object()),
+                ],
+                args=SimpleNamespace(model_type="hybrid_mla_gdn"),
+            )
+            with self.assertRaises(MongrelKVCompatibilityError):
+                hydrate_prompt_cache(
+                    hybrid_mla, [KVCache(), ArraysCache(size=2)], alt_loaded
+                )
+
+        # Non-MLA MKKV page MUST fail closed on DeepSeek-V2 ("other" layer kind).
+        from mlx_lm.models import deepseek_v2
+
+        v2_cfg = deepseek_v2.ModelArgs(
+            model_type="deepseek_v2",
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=32,
+            q_lora_rank=32,
+            qk_rope_head_dim=16,
+            v_head_dim=16,
+            qk_nope_head_dim=16,
+            first_k_dense_replace=2,
+            max_position_embeddings=128,
+            rope_theta=10000.0,
+            rope_scaling={
+                "factor": 1.0,
+                "original_max_position_embeddings": 128,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "mscale": 1.0,
+                "mscale_all_dim": 0,
+            },
+        )
+        v2_model = deepseek_v2.Model(v2_cfg)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(
+                v2_model, query_tokens, parse_mkkv(non_mla_blob)
+            )
+
+        # gpt-oss-style attention with `sinks` on plain KVCache stays `full_attention`!
+        gpt_oss_stub = SimpleNamespace(
+            model_type="gpt_oss",
+            layers=[
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(n_kv_heads=2, head_dim=64, sinks=mx.zeros((4,)))
+                )
+            ],
+            args=SimpleNamespace(model_type="gpt_oss"),
+        )
+        oss_caps = describe_mongrelkv_capabilities(gpt_oss_stub)
+        self.assertTrue(oss_caps.supports_mkkv)
+        self.assertEqual(oss_caps.global_layers, (0,))
+
+        # Round 4 regressions:
+        # 1. FWHT quant_id=6 supports power-of-2 head_dim up to 32768 (MAX_HEAD_DIM=65535), e.g. 4096.
+        k_4096 = np.random.default_rng(4096).normal(0.0, 0.25, size=(1, 1, 4096)).astype(np.float32)
+        blob_4096 = encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=1,
+            layers_kv={0: (k_4096, None)},
+            layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT},
+            n_kv_heads=1,
+        )
+        parsed_4096 = parse_mkkv(blob_4096)
+        self.assertEqual(parsed_4096.layers[0].head_dim, 4096)
+        dec_4096, dec_v = parsed_4096.layers[0].dequantize(1, 1, scope="generic_mla")
+        self.assertIsNone(dec_v)
+        self.assertEqual(dec_4096.shape, (1, 1, 4096))
+        cos_4096 = float(
+            np.dot(k_4096.reshape(-1), dec_4096.reshape(-1))
+            / (np.linalg.norm(k_4096) * np.linalg.norm(dec_4096) + 1e-12)
+        )
+        self.assertGreater(cos_4096, 0.99)
+
+        # 2. compute_mongrelkv_cache_key MUST distinguish captured_token_origin values
+        #    while staying backwards-compatible for captured_token_origin=0.
+        sha_same = "a" * 64
+        k_default = compute_mongrelkv_cache_key(model_key="m", page_sha256=sha_same, pos_offset=32)
+        k_orig0 = compute_mongrelkv_cache_key(
+            model_key="m", page_sha256=sha_same, pos_offset=32, captured_token_origin=0
+        )
+        k_orig16 = compute_mongrelkv_cache_key(
+            model_key="m", page_sha256=sha_same, pos_offset=32, captured_token_origin=16
+        )
+        k_orig32 = compute_mongrelkv_cache_key(
+            model_key="m", page_sha256=sha_same, pos_offset=32, captured_token_origin=32
+        )
+        self.assertEqual(k_default, k_orig0)
+        self.assertNotEqual(k_orig0, k_orig16)
+        self.assertNotEqual(k_orig16, k_orig32)
+        for bad_origin in (-1, True):
+            with self.assertRaises(MongrelKVSecurityError):
+                compute_mongrelkv_cache_key(
+                    model_key="m",
+                    page_sha256=sha_same,
+                    captured_token_origin=bad_origin,
+                )
+
+        # Round 5 P2 regressions:
+        # 1. Accessing lazy layer.k BEFORE layer.dequantize(...) MUST still materialize V cleanly
+        #    for both BF16 (quant 0) and K_INT8_V_INT4_G32_FWHT (quant 4).
+        from mlx_lm.models.mongrelkv import (
+            MongrelKVLayer,
+            validate_mongrelkv_mla_compatibility,
+        )
+
+        rng_lazy = np.random.default_rng(505)
+        k_g = rng_lazy.normal(0.0, 0.25, size=(2, 2, 64)).astype(np.float32)
+        v_g = rng_lazy.normal(0.0, 0.25, size=(2, 2, 64)).astype(np.float32)
+        for q_lazy in (KvQuantKind.BF16, KvQuantKind.K_INT8_V_INT4_G32_FWHT):
+            b_lazy = encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=2,
+                layers_kv={0: (k_g, v_g)},
+                layer_quants={0: q_lazy},
+                n_kv_heads=2,
+            )
+            p_lazy = parse_mkkv(b_lazy)
+            lv_lazy = p_lazy.layers[0]
+            k_first = lv_lazy.k
+            k_deq, v_deq = lv_lazy.dequantize(2, 2, scope="generic_global")
+            self.assertIsNotNone(v_deq)
+            np.testing.assert_array_equal(k_first, k_deq)
+            self.assertEqual(v_deq.shape, (2, 2, 64))
+            self.assertTrue(np.all(np.isfinite(v_deq)))
+
+        # Missing V on exclusively non-MLA FWHT quants (4/5) MUST fail closed even when scope=None!
+        for q_fwht_kv in (
+            KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+            KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+        ):
+            bad_no_v = MongrelKVLayer(
+                layer_id=0,
+                head_dim=64,
+                is_global=True,
+                quant=q_fwht_kv,
+                k=k_g,
+                v=None,
+            )
+            with self.assertRaises(MongrelKVValidationError):
+                bad_no_v.dequantize(2, 2)
+
+        # 2. validate_mongrelkv_mla_compatibility fails closed BEFORE warm LRU lookup when
+        #    identical MLA blob bytes have a missing or mismatched manifest position_contract.
+        with tempfile.TemporaryDirectory() as td_mla_lru:
+            mp = Path(td_mla_lru)
+            (mp / "ok.mkkv").write_bytes(alt_bf16)
+            (mp / "ok.raw").write_bytes(b"ok-mla")
+            ok_man = _make_manifest(
+                layer_set=[0, 1],
+                shape=[2, len(doc_tokens), 1],
+                dtype="mixed_v2",
+                quantization="mixed_v2",
+                position_contract="engine_post_rope:mla_512_64",
+                payload_reference="ok.mkkv",
+                checksum=compute_combined_page_checksum(b"ok-mla", alt_bf16),
+                enable_thinking=False,
+            )
+            (mp / "ok.manifest.json").write_text(json.dumps(ok_man), encoding="utf-8")
+            ok_loaded = load_mongrelkv_page("ok.mkkv", allowed_dir=mp)
+            validate_mongrelkv_mla_compatibility(model, ok_loaded)
+
+            # Identical blob bytes, NO manifest -> MUST fail closed pre-LRU!
+            (mp / "noman.mkkv").write_bytes(alt_bf16)
+            noman_loaded = load_mongrelkv_page("noman.mkkv", allowed_dir=mp)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                validate_mongrelkv_mla_compatibility(model, noman_loaded)
+
+            # Identical blob bytes, wrong split manifest -> MUST fail closed pre-LRU!
+            (mp / "badsplit.mkkv").write_bytes(alt_bf16)
+            (mp / "badsplit.raw").write_bytes(b"ok-mla")
+            bad_man = dict(
+                ok_man,
+                position_contract="engine_post_rope:mla_448_128",
+                payload_reference="badsplit.mkkv",
+            )
+            (mp / "badsplit.manifest.json").write_text(json.dumps(bad_man), encoding="utf-8")
+            bad_loaded = load_mongrelkv_page("badsplit.mkkv", allowed_dir=mp)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                validate_mongrelkv_mla_compatibility(model, bad_loaded)
 
 
 if __name__ == "__main__":

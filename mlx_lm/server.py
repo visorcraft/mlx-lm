@@ -62,6 +62,7 @@ from .models.mongrelkv import (
     load_hmac_key_file,
     prepare_and_hydrate_prompt_cache,
     resolve_mongrelkv_page_path,
+    validate_mongrelkv_mla_compatibility,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
     warmup_mongrelkv_mlx,
@@ -798,6 +799,7 @@ class ResponseGenerator:
             expected_base_fingerprint=mongrel_kv.base_fingerprint,
             fallback_model_path=getattr(self.cli_args, "model", None),
         )
+        validate_mongrelkv_mla_compatibility(model, loaded_page)
 
         # Compute strict salted cache namespace for pure-GQA LRUPromptCache isolation (I4).
         salted_model_key = None
@@ -806,6 +808,7 @@ class ResponseGenerator:
             vision is None
             and isinstance(loaded_page.page, MongrelKVPage)
             and not loaded_page.page.has_local_layers
+            and not loaded_page.page.is_mla
         ):
             caps = describe_mongrelkv_capabilities(model)
             if (
@@ -813,6 +816,7 @@ class ResponseGenerator:
                 and not caps.swa_layers
                 and not caps.gdn_layers
                 and not caps.mamba2_layers
+                and not caps.mla_layers
                 and not caps.is_looped
             ):
                 salted_model_key = compute_mongrelkv_cache_key(
@@ -822,6 +826,7 @@ class ResponseGenerator:
                     system_prompt_sha256=loaded_page.system_prompt_sha256,
                     base_fingerprint=loaded_page.base_fingerprint,
                     tenant_id=mongrel_kv.tenant_id or None,
+                    captured_token_origin=loaded_page.captured_token_origin,
                 )
                 allow_salted_lru = True
 
